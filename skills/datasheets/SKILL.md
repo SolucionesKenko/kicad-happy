@@ -16,15 +16,37 @@ description: Extract structured specifications from electronic component datashe
 | `thermal` | **Consumer** — package Rθ_JA + junction temperature limits drive Tj estimates (TS-001..TJ-001) |
 | `bom` | **Indirect** — coverage of structured extractions affects BOM verification confidence |
 
-**Handoff guidance:** This skill is consumer infrastructure. The typical flow is `distributor skill downloads PDF → datasheets skill extracts → analyzer skill queries`. Use this skill directly when (a) the user asks to extract or verify a specific MPN, (b) an analyzer reports `trust_level: low` and the gap is per-MPN extraction quality, or (c) a new MPN was added to the BOM and downstream detectors should pick up its verified specs. Don't run this skill in isolation if the user just wants a design review — call it from the kicad workflow at the "Sync datasheets" step instead.
+**Handoff guidance:** This skill is consumer infrastructure. The typical flow is `distributor skill downloads PDF → datasheets skill extracts → analyzer skill queries` — that is the tier 2 path below; when the SheetsData MCP server is connected, tier 1 short-circuits the download and extract steps. Use this skill directly when (a) the user asks to extract or verify a specific MPN, (b) an analyzer reports `trust_level: low` and the gap is per-MPN extraction quality, or (c) a new MPN was added to the BOM and downstream detectors should pick up its verified specs. Don't run this skill in isolation if the user just wants a design review — call it from the kicad workflow at the "Sync datasheets" step instead.
 
 ## Purpose
 
-Extract structured, machine-readable specifications from component datasheet PDFs and make them available to analyzer skills. Works on whatever PDFs are downloaded under `<project>/datasheets/` (downloads are owned by distributor skills like `digikey`, `mouser`, `lcsc`, `element14`).
+Extract structured, machine-readable specifications for components and make them available to analyzer skills. Facts come from the SheetsData MCP server when it is connected, and otherwise from PDFs downloaded under `<project>/datasheets/` (downloads are owned by distributor skills like `digikey`, `mouser`, `lcsc`, `element14`).
+
+## Spec source resolution order
+
+Always check the local cache first — `lookup(mpn)` is free, offline, and page-anchored. On a cache miss (or a stale/low-quality entry), resolve the MPN through the tiers below in order, stopping at the first that answers:
+
+| Tier | Source | Use when | Confidence ceiling |
+|------|--------|----------|--------------------|
+| 0 | **Local cache** — `datasheets/extracted/<MPN>.json` via `lookup()` | Always try first | `high` |
+| 1 | **SheetsData MCP server** — `search_parts`, `read_datasheet`, `get_part_details`, … | Its tools are present in the tool list (any host prefix) | `medium` |
+| 2 | **Distributor API download** — `digikey` / `mouser` / `element14` / `lcsc` fetch the PDF with their API keys, then this skill's extraction pipeline runs on it | SheetsData is unavailable and distributor credentials are configured | `high` |
+| 3 | **Web** — web search for the manufacturer PDF (`"<MPN>" datasheet filetype:pdf`), then the same extraction pipeline | No distributor credentials, or the distributors don't carry the part | `high` from the PDF, `low` from a product page |
+
+Rules that hold across tiers:
+
+- **Detect, don't probe.** Tier 1 counts as available only if the SheetsData tools appear in the tool list. Match the bare tool-name suffix (`…__read_datasheet`), since host prefixes differ. A speculative call that errors still costs a turn and may bill a credit. SheetsData's own auth mode (OAuth vs a `SHEETSDATA_API_KEY` Bearer header) is a client-config detail, not a separate tier — either way the tools are simply present or absent.
+- **Degrade silently, report loudly.** Never block a review to ask the user to install the MCP server or set a key; drop to the next tier and name the tier you used in the finding's evidence.
+- **Tiers 2–3 share the PDF path.** They differ only in how the PDF arrives — distributor API vs web search. Extraction is `plan_extraction.py` → dispatch → `merge_results.py` either way. Specs quoted off a product page or a search snippet rather than the PDF are `low` confidence and are never cached.
+- **Tier 2 before tier 3 for a reason.** Distributor APIs return stable, direct PDF links for the exact orderable MPN (`digikey` is the default); web search can land on a superseded revision or a mirror. Prefer the distributor link when both are available.
+- **The cache wins conflicts.** A cached fact is anchored to a specific PDF revision; a SheetsData fact is not. On disagreement, keep the cached value and report the discrepancy.
+
+Setup, the full tool list, argument hygiene, response→schema mapping, and provenance rules: [`references/sheetsdata-mcp.md`](references/sheetsdata-mcp.md).
 
 ## Scope
 
 This skill owns:
+- **Spec source arbitration** — the tier ladder above: which source answers a given MPN lookup, what confidence its facts carry, and what may be written back to the cache.
 - **Extraction schemas** — canonical JSON structures for per-MPN specs. v1.4 ships 6 JSON Schema Draft 2020-12 schemas under `schemas/` (`base`, `pinout`, `spec_value`, `regulator`, `extraction`, `manifest`) plus 5 v1.4 category extensions (diode, transistor, opamp, mcu, crystal). v1.3 cache format (`EXTRACTION_VERSION` in `scripts/datasheet_extract_cache.py`) is still read for compat.
 - **Typed access layer (v1.4)** — `datasheet_types/` package exposes `DatasheetFacts`, `SpecValue`, `Pin`, `Pinout`, `lookup()`, `best()`, `trusted()`, `has_data()`. Recommended for all new consumers.
 - **PDF page selection** — heuristics to pick pages most likely to contain pinouts, e-chars, applications, SPICE models.
@@ -36,6 +58,7 @@ This skill owns:
 
 - **No PDF downloading.** That is owned by distributor skills (`digikey`, `mouser`, `lcsc`, `element14`).
 - **No global library.** Each project's extractions live in `<project>/datasheets/extracted/`. There is no shared cross-project cache.
+- **No SheetsData client of its own.** Tier 1 access goes through the MCP tools the host already exposes (or the `npx @sheetsdata/mcp` stdio proxy). This skill does not ship an HTTP wrapper, and it never reads, stores, or echoes `SHEETSDATA_API_KEY` — the key lives in the MCP client config.
 
 ## Cache location
 
@@ -56,6 +79,7 @@ This skill owns:
 - `references/quality-scoring.md` — rubric details, score thresholds
 - `references/consumer-api.md` — how kicad/emc/spice/thermal consume extractions
 - `references/cache-layout.md` — v1.4 cache directory convention (per-MPN files, `_families/` reservation, staleness rules)
+- `references/sheetsdata-mcp.md` — tier 1 SheetsData setup (OAuth or API key), tool list, argument hygiene, response→schema mapping, provenance rules
 
 ## Entry-point scripts
 
@@ -71,7 +95,9 @@ This skill owns:
 
 ## Extraction workflow
 
-Run `python3 skills/datasheets/scripts/plan_extraction.py <project>` to generate an orchestration plan, then `merge_results.py` to validate and merge per-task outputs. Full scout→plan→dispatch→merge procedure: [`references/extraction-pipeline.md`](references/extraction-pipeline.md).
+This is the tier 2/3 path — the PDF pipeline, identical whether the PDF came from a distributor API or a web search. Run `python3 skills/datasheets/scripts/plan_extraction.py <project>` to generate an orchestration plan, then `merge_results.py` to validate and merge per-task outputs. Full scout→plan→dispatch→merge procedure: [`references/extraction-pipeline.md`](references/extraction-pipeline.md).
+
+At tier 1 there is no plan to run: `read_datasheet(mpn, section=...)` answers directly, and `prefetch_datasheets` warms a whole BOM in one call before a review. Run the PDF pipeline anyway when the project needs durable, page-anchored cache entries — SheetsData facts are capped at `medium` confidence and are only cached under the conditions in [`references/sheetsdata-mcp.md`](references/sheetsdata-mcp.md) § "Provenance and caching".
 
 ## Consuming extractions (v1.4 typed API)
 
@@ -117,3 +143,4 @@ Legacy detectors still call `get_regulator_features(mpn)` / `get_mcu_features(mp
 - **Before running analyzers on a new project** where datasheets are present but `datasheets/extracted/` is empty — the analyzers won't produce the extractions themselves.
 - **When a review flags low trust level** due to missing manufacturer evidence: extracting the ICs referenced by power regulators, MCUs, and high-speed peripherals typically flips `trust_level: low` → `mixed` or `high`.
 - **When a user asks for pin verification** ("verify U1 pin names match datasheet") — this skill's cached extraction is the authoritative source.
+- **When an analyzer hits an MPN with no PDF in the project at all.** Previously this meant a heuristic-only path; with the SheetsData MCP server connected, tier 1 answers it in one call without downloading anything. Prefer that over skipping the check.

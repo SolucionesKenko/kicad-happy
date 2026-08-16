@@ -10,6 +10,10 @@ The **datasheets** skill is the structured-spec layer that sits between the dist
 
 Each extraction is cached per-project, not globally — two projects with the same MPN can hold different extractions if they pin different datasheet revisions. There is no shared cross-project library.
 
+## Where Specs Come From
+
+The PDF pipeline below is not the only source. For a given MPN the skill resolves in this order — local cache → [SheetsData MCP server](https://github.com/octoco-ltd/sheetsdata-mcp) → distributor API download (DigiKey/Mouser/element14/LCSC keys) → web search for the manufacturer PDF. The last two feed the same extraction pipeline and differ only in how the PDF arrives. SheetsData returns structured sections (pinout, electrical, abs-max, package) without a local PDF, so it answers parts the project never downloaded; its facts are capped at `medium` confidence and only enter the cache when a local PDF anchors `source.sha256` and the response carries page numbers. Ladder rules: `skills/datasheets/SKILL.md` § "Spec source resolution order". Setup and response mapping: `skills/datasheets/references/sheetsdata-mcp.md`.
+
 ## How It Works
 
 ```
